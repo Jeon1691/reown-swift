@@ -4,7 +4,7 @@ import Foundation
 class PairingStateProvider {
     private let pairingStorage: WCPairingStorage
     private var pairingStatePublisherSubject = PassthroughSubject<Bool, Never>()
-    private var checkTimer: Timer?
+    private let checkTimer = DispatchSource.makeTimerSource(queue: .main)
     private var lastPairingState: Bool?
 
     public var pairingStatePublisher: AnyPublisher<Bool, Never> {
@@ -13,13 +13,15 @@ class PairingStateProvider {
 
     public init(pairingStorage: WCPairingStorage) {
         self.pairingStorage = pairingStorage
-        setupPairingStateCheckTimer()
+        checkTimer.schedule(deadline: .now() + 1, repeating: 1)
+        checkTimer.setEventHandler { [weak self] in
+            self?.checkPairingState()
+        }
+        checkTimer.resume()
     }
 
-    private func setupPairingStateCheckTimer() {
-        checkTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [unowned self] _ in
-            checkPairingState()
-        }
+    deinit {
+        checkTimer.cancel()
     }
 
     private func checkPairingState() {
