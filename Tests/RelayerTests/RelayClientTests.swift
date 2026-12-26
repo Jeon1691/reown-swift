@@ -12,6 +12,8 @@ final class RelayClientTests: XCTestCase {
     var publishers = Set<AnyCancellable>()
     var subscriptionsTracker: SubscriptionsTrackerMock!
 
+    private let relayRejection = JSONRPCError(code: -32000, message: "Relay rejected the request", data: AnyCodable("details"))
+
     override func setUp() {
         dispatcher = DispatcherMock()
         let logger = ConsoleLogger()
@@ -227,6 +229,109 @@ final class RelayClientTests: XCTestCase {
 
         dispatcher.respondToLastRequest()
         wait(for: [proposed], timeout: 2)
+    }
+
+    func testPublishThrowsRelayErrorReceivedBeforeSendReturns() {
+        dispatcher.responseError = relayRejection
+        let completed = expectOperationToThrow(relayRejection) { relay in
+            try await relay.publish(topic: "topic", payload: "payload", tag: 0, prompt: false, ttl: 60, tvfData: nil, coorelationId: nil)
+        }
+        wait(for: [completed], timeout: 2)
+    }
+
+    func testProposeSessionThrowsRelayErrorAfterSending() throws {
+        dispatcher.respondsToRequests = false
+        let sent = expectation(description: "Sent the proposal")
+        dispatcher.onAsyncSendFinished = { sent.fulfill() }
+        let topic = String.randomTopic()
+        let completed = expectOperationToThrow(relayRejection) { relay in
+            try await relay.proposeSession(pairingTopic: topic, sessionProposal: "proposal", correlationId: nil)
+        }
+        wait(for: [sent], timeout: 2)
+        let request = try XCTUnwrap(dispatcher.getRequestsSent().last)
+        let reply = try RPCResponse(matchingRequest: request, error: relayRejection).asJSONEncodedString()
+        dispatcher.onMessage?(reply)
+        wait(for: [completed], timeout: 2)
+        XCTAssertNil(subscriptionsTracker.getSubscription(for: topic))
+    }
+
+    func testSubscribeThrowsRelayErrorReceivedBeforeSendReturns() {
+        dispatcher.responseError = relayRejection
+        let topic = String.randomTopic()
+        let completed = expectOperationToThrow(relayRejection) { relay in
+            try await relay.subscribe(topic: topic)
+        }
+        wait(for: [completed], timeout: 2)
+        XCTAssertNil(subscriptionsTracker.getSubscription(for: topic))
+    }
+
+    func testBatchSubscribeUsesFirstMatchingRejectionAndIgnoresOtherErrors() throws {
+        dispatcher.respondsToRequests = false
+        let sent = expectation(description: "Sent the batch subscription")
+        dispatcher.onAsyncSendFinished = { sent.fulfill() }
+        let topics = [String.randomTopic(), String.randomTopic()]
+        let completed = expectOperationToThrow(relayRejection) { relay in
+            try await relay.batchSubscribe(topics: topics)
+        }
+        wait(for: [sent], timeout: 2)
+        let request = try XCTUnwrap(dispatcher.getRequestsSent().last)
+        let replies = [
+            RPCResponse(id: "another-request", error: .invalidRequest),
+            RPCResponse(errorWithoutID: .parseError),
+            RPCResponse(matchingRequest: request, error: relayRejection),
+            RPCResponse(matchingRequest: request, error: .internalError),
+        ]
+        for reply in replies {
+            dispatcher.onMessage?(try reply.asJSONEncodedString())
+        }
+        dispatcher.respondToLastRequest()
+        wait(for: [completed], timeout: 2)
+        XCTAssertTrue(topics.allSatisfy { subscriptionsTracker.getSubscription(for: $0) == nil })
+    }
+
+    func testPublishPreservesSendFailureWhenRelayErrorIsAlreadyBuffered() {
+        let sendFailure = URLError(.notConnectedToInternet)
+        dispatcher.responseError = relayRejection
+        dispatcher.asyncSendError = sendFailure
+        let completed = expectOperationToThrow(sendFailure) { relay in
+            try await relay.publish(topic: "topic", payload: "payload", tag: 0, prompt: false, ttl: 60, tvfData: nil, coorelationId: nil)
+        }
+        wait(for: [completed], timeout: 2)
+    }
+
+    func testPendingResponseStillTimesOutWithoutRelayResponse() async {
+        let replies = PassthroughSubject<Result<Void, JSONRPCError>, Never>()
+        let response = PendingRelayResponse(replies)
+        defer { response.cancel() }
+
+        do {
+            _ = try await response.value(timeout: .milliseconds(10), queue: .global())
+            XCTFail("Expected the unanswered relay request to time out")
+        } catch RelayError.requestTimeout {
+            replies.send(.failure(relayRejection))
+        } catch {
+            XCTFail("Expected a relay timeout, got \(error)")
+        }
+    }
+
+    private func expectOperationToThrow<ExpectedError: Error & Equatable>(
+        _ expectedError: ExpectedError,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        operation: @escaping (RelayClient) async throws -> Void
+    ) -> XCTestExpectation {
+        let completed = expectation(description: "Relay operation throws")
+        let relay = sut!
+        Task {
+            defer { completed.fulfill() }
+            do {
+                try await operation(relay)
+                XCTFail("Expected \(expectedError)", file: file, line: line)
+            } catch {
+                XCTAssertEqual(error as? ExpectedError, expectedError, file: file, line: line)
+            }
+        }
+        return completed
     }
 
     private func waitForHeldSends(_ count: Int, file: StaticString = #filePath, line: UInt = #line) {

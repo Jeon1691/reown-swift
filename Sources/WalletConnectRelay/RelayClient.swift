@@ -38,15 +38,9 @@ public final class RelayClient {
 
     private let messagePublisherSubject = PassthroughSubject<(topic: String, message: String, publishedAt: Date, attestation: String?), Never>()
 
-    private let subscriptionResponsePublisherSubject = PassthroughSubject<(RPCID?, [String]), Never>()
-    private var subscriptionResponsePublisher: AnyPublisher<(RPCID?, [String]), Never> {
-        subscriptionResponsePublisherSubject.eraseToAnyPublisher()
-    }
-
-    private let requestAcknowledgePublisherSubject = PassthroughSubject<RPCID?, Never>()
-    private var requestAcknowledgePublisher: AnyPublisher<RPCID?, Never> {
-        requestAcknowledgePublisherSubject.eraseToAnyPublisher()
-    }
+    private typealias RelayReply<Value> = (id: RPCID, result: Result<Value, JSONRPCError>)
+    private let subscriptionResponsePublisherSubject = PassthroughSubject<RelayReply<[String]>, Never>()
+    private let requestAcknowledgePublisherSubject = PassthroughSubject<RelayReply<Void>, Never>()
     private var publishers = [AnyCancellable]()
 
     private let clientIdStorage: ClientIdStoring
@@ -145,17 +139,17 @@ public final class RelayClient {
         logger.debug("[Publish] Sending payload on topic: \(topic)")
 
         // Listen before sending: the relay can acknowledge before the send returns.
-        let acknowledgement = PendingRelayResponse(requestAcknowledgePublisher.filter { $0 == request.id })
+        let acknowledgement = pendingResponse(requestAcknowledgePublisherSubject, for: request.id)
         defer { acknowledgement.cancel() }
 
         try await dispatcher.protectedSend(message, connectUnconditionally: true)
 
         do {
-            _ = try await acknowledgement.value(timeout: .seconds(60), queue: concurrentQueue)
+            try await acknowledgement.value(timeout: .seconds(60), queue: concurrentQueue).get()
             logger.debug("[Publish] Published payload on topic: \(topic)")
-        } catch {
+        } catch RelayError.requestTimeout {
             logger.debug("[Publish] Relay request timeout for topic: \(topic)")
-            throw error
+            throw RelayError.requestTimeout
         }
     }
 
@@ -164,7 +158,7 @@ public final class RelayClient {
         let message = try request.asJSONEncodedString()
 
         // Listen before sending: the relay can acknowledge before the send returns.
-        let acknowledgement = PendingRelayResponse(requestAcknowledgePublisher.filter { $0 == request.id })
+        let acknowledgement = pendingResponse(requestAcknowledgePublisherSubject, for: request.id)
         defer { acknowledgement.cancel() }
 
         try await dispatcher.protectedSend(message, connectUnconditionally: true)
@@ -172,10 +166,10 @@ public final class RelayClient {
         // Return only once the relay holds the proposal. A wallet that subscribes to the pairing
         // topic while the relay is still handling this request is not sent the proposal.
         do {
-            _ = try await acknowledgement.value(timeout: .seconds(60), queue: concurrentQueue)
-        } catch {
+            try await acknowledgement.value(timeout: .seconds(60), queue: concurrentQueue).get()
+        } catch RelayError.requestTimeout {
             logger.debug("[ProposeSession] Relay request timeout for topic: \(pairingTopic)")
-            throw error
+            throw RelayError.requestTimeout
         }
         topicsTracker.addTopics([pairingTopic])
         subscriptionsTracker.setSubscription(for: pairingTopic, id: UUID().uuidString)
@@ -233,7 +227,7 @@ public final class RelayClient {
             let request = makeRequest(newTopics)
 
             // Listen before sending: the relay can respond before the send returns.
-            let response = pendingSubscriptionResponse(requestId: request.id)
+            let response = pendingResponse(subscriptionResponsePublisherSubject, for: request.id)
             defer { response.cancel() }
 
             do {
@@ -296,22 +290,25 @@ public final class RelayClient {
         }
     }
 
-    private func pendingSubscriptionResponse(requestId: RPCID?) -> PendingRelayResponse<(RPCID?, [String])> {
-        PendingRelayResponse(subscriptionResponsePublisher.filter { $0.0 == requestId })
+    private func pendingResponse<Value>(
+        _ publisher: PassthroughSubject<RelayReply<Value>, Never>,
+        for requestId: RPCID?
+    ) -> PendingRelayResponse<Result<Value, JSONRPCError>> {
+        PendingRelayResponse(publisher.filter { $0.id == requestId }.map { $0.result })
     }
 
     private func waitForSubscriptionResponse(
-        _ response: PendingRelayResponse<(RPCID?, [String])>,
+        _ response: PendingRelayResponse<Result<[String], JSONRPCError>>,
         topics: [String],
         logPrefix: String
     ) async throws {
         let subscriptionIds: [String]
         do {
             // The 30-second timeout starts once the request has been sent
-            subscriptionIds = try await response.value(timeout: .seconds(30), queue: concurrentQueue).1
-        } catch {
+            subscriptionIds = try await response.value(timeout: .seconds(30), queue: concurrentQueue).get()
+        } catch RelayError.requestTimeout {
             logger.debug("\(logPrefix) Relay request timeout for topics: \(topics)")
-            throw error
+            throw RelayError.requestTimeout
         }
         logger.debug("\(logPrefix) Subscribed to topics: \(topics)")
 
@@ -397,15 +394,19 @@ public final class RelayClient {
         } else if let response = tryDecode(RPCResponse.self, from: payload) {
             switch response.outcome {
             case .response(let anyCodable):
+                guard let id = response.id else { return }
                 if let _ = try? anyCodable.get(Bool.self) {
-                    requestAcknowledgePublisherSubject.send(response.id)
+                    requestAcknowledgePublisherSubject.send((id, .success(())))
                 } else if let subscriptionId = try? anyCodable.get(String.self) {
-                    subscriptionResponsePublisherSubject.send((response.id, [subscriptionId]))
+                    subscriptionResponsePublisherSubject.send((id, .success([subscriptionId])))
                 } else if let subscriptionIds = try? anyCodable.get([String].self) {
-                    subscriptionResponsePublisherSubject.send((response.id, subscriptionIds))
+                    subscriptionResponsePublisherSubject.send((id, .success(subscriptionIds)))
                 }
             case .error(let rpcError):
                 logger.error("Received RPC error from relay network: \(rpcError)")
+                guard let id = response.id else { return }
+                requestAcknowledgePublisherSubject.send((id, .failure(rpcError)))
+                subscriptionResponsePublisherSubject.send((id, .failure(rpcError)))
             }
         } else {
             logger.error("Unexpected request/response from network")

@@ -43,6 +43,9 @@ class DispatcherMock: Dispatching {
 
     /// While false, the simulated relay does not respond; deliver a response with `respondToLastRequest()`.
     var respondsToRequests = true
+    var responseError: JSONRPCError?
+    var asyncSendError: Error?
+    var onAsyncSendFinished: (() -> Void)?
 
     func respondToLastRequest() {
         respond(to: lastMessage)
@@ -74,6 +77,8 @@ class DispatcherMock: Dispatching {
             }
         }
         try await send(string)
+        if let asyncSendError { throw asyncSendError }
+        onAsyncSendFinished?()
     }
 
     func connect() {
@@ -93,13 +98,20 @@ class DispatcherMock: Dispatching {
 
         usleep(20)
         if respondsToRequests {
-            respond(to: string)
+            respond(to: string, error: responseError)
         }
     }
 
-    private func respond(to string: String) {
+    private func respond(to string: String, error: JSONRPCError? = nil) {
         if let data = string.data(using: .utf8),
            let request = try? JSONDecoder().decode(RPCRequest.self, from: data) {
+            if let error {
+                let response = RPCResponse(matchingRequest: request, error: error)
+                if let json = try? response.asJSONEncodedString() {
+                    onMessage?(json)
+                }
+                return
+            }
             // Simulate the response: subscription ids for subscribes, an acknowledgement otherwise
             let result: AnyCodable
             if let params = try? request.params?.get(BatchSubscribe.Params.self) {
