@@ -196,6 +196,9 @@ let package = Package(
             path: "Sources/WalletConnectPay",
             resources: [.copy("PackageConfig.json")]),
         .testTarget(
+            name: "ReownAppKitCoreTests",
+            dependencies: ["ReownAppKit"]),
+        .testTarget(
             name: "WalletConnectSignTests",
             dependencies: ["WalletConnectSign", "WalletConnectUtils", "TestingUtils", "WalletConnectVerify"]),
         .testTarget(

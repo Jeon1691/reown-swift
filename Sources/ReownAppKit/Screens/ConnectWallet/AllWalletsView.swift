@@ -17,8 +17,6 @@ struct AllWalletsView: View {
     @State private var hasSearched: Bool = false
     let searchTermPublisher = PassthroughSubject<String, Never>()
     
-    private let semaphore = AsyncSemaphore(count: 1)
-    
     var isSearching: Bool {
         searchTerm.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2
     }
@@ -44,9 +42,6 @@ struct AllWalletsView: View {
             } else {
                 regularGrid()
             }
-        }
-        .onAppear {
-            fetchWallets()
         }
         .animation(.default, value: isSearching)
         .frame(maxHeight: UIScreen.main.bounds.height - 240)
@@ -77,6 +72,7 @@ struct AllWalletsView: View {
     
     @ViewBuilder
     private func regularGrid() -> some View {
+        let nextPage = store.currentPage + 1
         ScrollView {
             LazyVGrid(
                 columns: Array(
@@ -109,7 +105,7 @@ struct AllWalletsView: View {
                     gridElement(for: wallet)
                 }
                 
-                if interactor.isLoading || store.currentPage < store.totalPages {
+                if !interactor.walletPageFetchFailed && nextPage <= store.totalPages {
                     ForEach(1 ... calculateNumberOfColumns() * 4, id: \.self) { _ in
                         Button(action: {}, label: { Text("Loading") })
                             .buttonStyle(W3MCardSelectStyle(
@@ -121,12 +117,20 @@ struct AllWalletsView: View {
                             ))
                     }
                     .onAppear {
-                        fetchWallets()
+                        fetchWallets(page: nextPage)
                     }
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.bottom, 60)
+            .padding(.bottom, interactor.walletPageFetchFailed ? Spacing.s : 60)
+
+            if interactor.walletPageFetchFailed {
+                Button("Retry loading wallets") {
+                    fetchWallets(page: nextPage, retryingPage: true)
+                }
+                .disabled(interactor.isLoading)
+                .padding(.bottom, 60)
+            }
         }
     }
     
@@ -202,23 +206,19 @@ struct AllWalletsView: View {
         .id(wallet.id)
     }
     
-    private func fetchWallets(search: String = "") {
-        Task {
+    private func fetchWallets(search: String = "", page: Int? = nil, retryingPage: Bool = false) {
+        Task { @MainActor in
             do {
-                try await semaphore.withTurn {
-                    try await interactor.fetchWallets(search: search)
-                }
+                try await interactor.fetchWallets(search: search, page: page, retryingPage: retryingPage)
                 if !search.isEmpty {
-                    DispatchQueue.main.async {
-                        self.hasSearched = true
-                    }
+                    hasSearched = true
                 }
             } catch {
                 store.toast = .init(style: .error, message: "Network error")
             }
         }
     }
-    
+
     private func qrButton() -> some View {
         Button {
             router.setRoute(Router.ConnectingSubpage.qr)

@@ -1,10 +1,14 @@
 import UIKit
 
 final class W3MAPIInteractor: ObservableObject {
-    @Published var isLoading: Bool = false
+    @Published private(set) var isLoading = false
+    @Published private(set) var walletPageFetchFailed = false
     
     private let store: Store
     private let uiApplicationWrapper: UIApplicationWrapper
+    private let getWallets: @MainActor (Int, Int, String) async throws -> GetWalletsResponse
+    private let recommendedWalletIds: () -> [String]
+    private let walletFetchSemaphore = AsyncSemaphore(count: 1)
     
     private let entriesPerPage: Int = 40
     
@@ -12,95 +16,97 @@ final class W3MAPIInteractor: ObservableObject {
         
     init(
         store: Store = .shared,
-        uiApplicationWrapper: UIApplicationWrapper = .live
+        uiApplicationWrapper: UIApplicationWrapper = .live,
+        getWallets: @escaping @MainActor (Int, Int, String) async throws -> GetWalletsResponse = W3MAPIInteractor.requestWallets,
+        recommendedWalletIds: @escaping () -> [String] = { AppKit.config.recommendedWalletIds }
     ) {
         self.store = store
         self.uiApplicationWrapper = uiApplicationWrapper
+        self.getWallets = getWallets
+        self.recommendedWalletIds = recommendedWalletIds
     }
     
-    func fetchWallets(search: String = "") async throws {
-        if search.isEmpty {
-            if store.currentPage + 1 > store.totalPages {
-                return
-            }
-            
-            store.currentPage = min(store.currentPage + 1, store.totalPages)
+    @MainActor
+    func fetchWallets(search: String = "", page: Int? = nil, retryingPage: Bool = false) async throws {
+        let requestedPage = search.isEmpty ? (page ?? store.currentPage + 1) : 1
+        try await walletFetchSemaphore.withTurn {
+            try await self.fetchWalletsPage(search: search, page: requestedPage, retryingPage: retryingPage)
         }
-        
-        DispatchQueue.main.async {
-            self.isLoading = true
+    }
+
+    @MainActor
+    private func fetchWalletsPage(search: String, page: Int, retryingPage: Bool) async throws {
+        let isSearch = !search.isEmpty
+        if !isSearch {
+            guard page == store.currentPage + 1,
+                  page <= store.totalPages,
+                  retryingPage == walletPageFetchFailed else { return }
         }
 
+        isLoading = true
+        defer { isLoading = false }
+
+        let response: GetWalletsResponse
+        do {
+            response = try await getWallets(page, isSearch ? 100 : entriesPerPage, search)
+            try await fetchWalletImages(for: response.data)
+        } catch {
+            if !isSearch { walletPageFetchFailed = true }
+            throw error
+        }
+
+        var wallets = response.data
+        for index in wallets.indices {
+            wallets[index].isInstalled = store.installedWalletIds.contains(wallets[index].id)
+        }
+
+        let recommendedWalletIds = recommendedWalletIds()
+        if !recommendedWalletIds.isEmpty {
+            wallets.sort { wallet1, wallet2 in
+                let index1 = recommendedWalletIds.firstIndex(of: wallet1.id)
+                let index2 = recommendedWalletIds.firstIndex(of: wallet2.id)
+
+                // Respect the configured order of recommended wallets and rank them first.
+                if let index1 = index1, let index2 = index2 {
+                    return index1 < index2
+                } else if index1 != nil {
+                    return true
+                } else if index2 != nil {
+                    return false
+                } else {
+                    return wallet1.order < wallet2.order
+                }
+            }
+        }
+
+        if isSearch {
+            let matchingCustomWallets = store.customWallets.filter { $0.name.contains(search) }
+            store.searchedWallets = wallets + matchingCustomWallets
+        } else {
+            store.searchedWallets = []
+            store.currentPage = page
+            store.wallets.formUnion(wallets + store.customWallets)
+            totalEntries = response.count
+            store.totalPages = Int(ceil(Double(response.count) / Double(entriesPerPage)))
+            walletPageFetchFailed = false
+        }
+    }
+
+    @MainActor
+    private static func requestWallets(page: Int, entries: Int, search: String) async throws -> GetWalletsResponse {
         let params = Web3ModalAPI.GetWalletsParams(
-            page: search.isEmpty ? store.currentPage : 1,
-            entries: search.isEmpty ? entriesPerPage : 100,
+            page: page,
+            entries: entries,
             search: search,
             projectId: AppKit.config.projectId,
             metadata: AppKit.config.metadata,
             include: AppKit.config.includedWalletIds,
             exclude: AppKit.config.excludedWalletIds
         )
-
         let httpClient = HTTPNetworkClient(host: "api.web3modal.com")
-        let response = try await httpClient.request(
-            GetWalletsResponse.self,
-            at: Web3ModalAPI.getWallets(
-                params: params
-            )
-        )
-    
-        try await fetchWalletImages(for: response.data)
-        
-        DispatchQueue.main.async { [self] in
-            var wallets = response.data
-                
-            for index in wallets.indices {
-                let contains = store.installedWalletIds.contains(wallets[index].id)
-                wallets[index].isInstalled = contains
-            }
-            
-            // Sort wallets based on recommendedWalletIds if they are set
-            if !AppKit.config.recommendedWalletIds.isEmpty {
-                wallets.sort { wallet1, wallet2 in
-                    let index1 = AppKit.config.recommendedWalletIds.firstIndex(of: wallet1.id)
-                    let index2 = AppKit.config.recommendedWalletIds.firstIndex(of: wallet2.id)
-                    
-                    // Both wallets are in the recommendedWalletIds array
-                    if let index1 = index1, let index2 = index2 {
-                        return index1 < index2 // Maintain the order they were specified in the array
-                    }
-                    // Only wallet1 is in the recommendedWalletIds array
-                    else if index1 != nil {
-                        return true
-                    }
-                    // Only wallet2 is in the recommendedWalletIds array
-                    else if index2 != nil {
-                        return false
-                    }
-                    // Neither wallet is in the recommendedWalletIds array
-                    else {
-                        return wallet1.order < wallet2.order
-                    }
-                }
-            }
-            
-            if !search.isEmpty {
-                let matchingCustomWallets = store.customWallets.filter { wallet in
-                    wallet.name.contains(search)
-                }
-                
-                self.store.searchedWallets = wallets + matchingCustomWallets
-            } else {
-                self.store.searchedWallets = []
-                self.store.wallets.formUnion(wallets + store.customWallets)
-                self.totalEntries = response.count
-                self.store.totalPages = Int(ceil(Double(response.count) / Double(entriesPerPage)))
-            }
-            
-            self.isLoading = false
-        }
+        return try await httpClient.request(GetWalletsResponse.self, at: Web3ModalAPI.getWallets(params: params))
     }
-    
+
     func fetchAllWalletMetadata() async throws {
         let httpClient = HTTPNetworkClient(host: "api.web3modal.com")
         let response = try await httpClient.request(

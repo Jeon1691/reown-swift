@@ -144,6 +144,16 @@
             skipped = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "ReownAppKitCoreTests"
+               BuildableName = "ReownAppKitCoreTests"
+               BlueprintName = "ReownAppKitCoreTests"
+               ReferencedContainer = "container:..">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "WalletConnectSignTests"
                BuildableName = "WalletConnectSignTests"
                BlueprintName = "WalletConnectSignTests"

@@ -57,6 +57,13 @@
     {
       "target" : {
         "containerPath" : "container:",
+        "identifier" : "ReownAppKitCoreTests",
+        "name" : "ReownAppKitCoreTests"
+      }
+    },
+    {
+      "target" : {
+        "containerPath" : "container:",
         "identifier" : "WalletConnectSignTests",
         "name" : "WalletConnectSignTests"
       }
